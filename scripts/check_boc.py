@@ -24,6 +24,7 @@ from directory_diff import directory_index
 ROOT = Path(__file__).resolve().parents[1]
 DATASET = ROOT / "centros.csv"
 FIELD_OVERRIDES = ROOT / "data" / "centre_field_overrides.csv"
+NAME_HISTORY = ROOT / "data" / "centre_name_history.csv"
 OUTPUT_DIR = ROOT / "dist"
 OUTPUT_JSON = OUTPUT_DIR / "boc-watch.json"
 OUTPUT_MD = OUTPUT_DIR / "boc-watch.md"
@@ -167,6 +168,66 @@ def compare_directory(
     return issues
 
 
+def canonical(value: str) -> str:
+    """Return normalized text with uniform dashes and quotes."""
+    return normalized(value).translate(str.maketrans("\u2013—\u2011“”«»", '---""""'))
+
+
+def granted_name(title: str) -> str:
+    """Return the specific name granted by a naming order title, or an empty string."""
+    match = re.search(r'"([^"]+)"\s*\.?$', canonical(title))
+    return match.group(1).strip() if match else ""
+
+
+def load_recorded_orders(catalog: dict[str, dict[str, str]], path: Path) -> set[str]:
+    """Return the URLs of the recorded orders whose name reached the catalogue."""
+    urls: set[str] = set()
+    with path.open(encoding="utf-8-sig", newline="") as handle:
+        for row in csv.DictReader(handle):
+            centre = catalog.get(row["Codigo"].strip(), {})
+            names = [
+                centre.get("Denominacion") or "",
+                *(centre.get("DenominacionesAnteriores") or "").split("|"),
+            ]
+            if normalized(row["DenominacionNueva"]) in map(normalized, names):
+                urls.add(row["FuenteURL"].strip())
+    return urls
+
+
+def reconcile_naming_order(
+    title: str,
+    checks: list[dict[str, Any]],
+    catalog: dict[str, dict[str, str]],
+    recorded: bool,
+) -> None:
+    """Update the issues of a naming order that may be ahead of the directory.
+
+    The directory may take weeks to publish a new name. Until then it agrees with
+    the outdated catalogue, or keeps a former name of a corrected one. An order
+    whose name or centre cannot be identified is pending until it is recorded, and
+    so is one that quotes several centres while any of them lacks the granted name.
+    """
+    if "denominacion especifica" not in normalized(title):
+        return
+    name = granted_name(title)
+    unnamed: list[dict[str, Any]] = []
+    for check in checks:
+        current = canonical(check["catalogue_name"]).partition(" ")[2]
+        named = bool(name) and check["catalogue_active"] and current == name
+        if not named:
+            unnamed.append(check)
+        former = catalog.get(check["code"], {}).get("DenominacionesAnteriores") or ""
+        lagging = normalized(check["directory_name"]) in map(normalized, former.split("|"))
+        if (named or recorded) and lagging:
+            check["issues"] = [
+                issue for issue in check["issues"] if issue != "name_differs_from_directory"
+            ]
+    if recorded or any(check["issues"] for check in checks):
+        return
+    for check in unnamed:
+        check["issues"] = ["boc_name_not_applied"]
+
+
 def verified_rename(
     title: str, publication: str, codes: list[str], check: dict[str, Any]
 ) -> bool:
@@ -179,13 +240,9 @@ def verified_rename(
     ):
         return False
 
-    def canonical(value: str) -> str:
-        return normalized(value).translate(str.maketrans("\u2013—\u2011“”«»", '---""""'))
-
-    title_name = re.search(r'"([^"]+)"\s*\.?$', canonical(title))
-    if not title_name:
+    name = granted_name(title)
+    if not name:
         return False
-    name = title_name.group(1).strip()
     prefix = canonical(check["catalogue_name"]).split(" ", 1)[0]
     if not prefix or canonical(check["directory_name"]) != f"{prefix} {name}":
         return False
@@ -286,8 +343,9 @@ def pending_report(candidates: list[dict[str, Any]]) -> str:
         "# Cambios del BOC pendientes de revisar",
         "",
         "Generado por `scripts/check_boc.py`. Añade las correcciones en",
-        "`data/centre_field_overrides.csv` o `data/centre_overrides.csv`;",
-        "este archivo desaparece solo cuando no quedan discrepancias.",
+        "`data/centre_field_overrides.csv` o `data/centre_overrides.csv` y los",
+        "cambios de nombre también en `data/centre_name_history.csv`, con la URL",
+        "de la orden; este archivo desaparece solo cuando no quedan discrepancias.",
         "",
     ]
     return "\n".join(header + lines).rstrip() + "\n"
@@ -299,6 +357,7 @@ def main() -> None:
     parser.add_argument("--propose-renames", action="store_true")
     args = parser.parse_args()
     catalog = load_catalog()
+    recorded_orders = load_recorded_orders(catalog, NAME_HISTORY)
     directory = directory_index()
     session = requests.Session()
     session.headers.update({"User-Agent": USER_AGENT})
@@ -325,6 +384,9 @@ def main() -> None:
             except requests.RequestException as exc:
                 unreadable.append({"url": url, "error": str(exc)})
                 continue
+            # The charset is only declared in the HTML, so requests would assume
+            # ISO-8859-1 and no accented term or name would match.
+            publication.encoding = "utf-8"
             publication_text = text_from_html(publication.text)
             if not is_relevant(publication_text):
                 continue
@@ -337,19 +399,18 @@ def main() -> None:
         for code in codes:
             entry = directory.get(code)
             catalog_row = catalog.get(code)
-            issues = compare_directory(code, catalog_row, entry)
-            attention_count += int(bool(issues))
-            checks.append(
-                {
-                    "code": code,
-                    "catalogue_present": catalog_row is not None,
-                    "catalogue_active": is_active(catalog_row) if catalog_row else None,
-                    "catalogue_name": (catalog_row or {}).get("Denominacion", ""),
-                    "directory_present": entry is not None,
-                    "directory_name": (entry or {}).get("name", ""),
-                    "issues": issues,
-                }
-            )
+            check = {
+                "code": code,
+                "catalogue_present": catalog_row is not None,
+                "catalogue_active": is_active(catalog_row) if catalog_row else None,
+                "catalogue_name": (catalog_row or {}).get("Denominacion", ""),
+                "directory_present": entry is not None,
+                "directory_name": (entry or {}).get("name", ""),
+                "issues": compare_directory(code, catalog_row, entry),
+            }
+            checks.append(check)
+        reconcile_naming_order(item["title"], checks, catalog, url in recorded_orders)
+        attention_count += sum(bool(check["issues"]) for check in checks)
 
         for check in checks:
             check["verified_rename"] = bool(url) and verified_rename(

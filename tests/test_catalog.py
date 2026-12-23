@@ -633,6 +633,137 @@ class CatalogueTest(unittest.TestCase):
             with path.open(encoding="utf-8", newline="") as handle:
                 self.assertEqual(rows, list(csv.DictReader(handle)))
 
+    def boc_pending(
+        self,
+        title: str,
+        body: str,
+        catalogue: list[tuple[str, str, str]],
+        directory: dict[str, str],
+        history: str = "",
+    ) -> str:
+        """Run the watch over one order and return its pending report."""
+        feed = check_boc.requests.Response()
+        feed.status_code = 200
+        feed._content = (
+            f"<rss><channel><item><title>{title}</title>"
+            "<guid>BOC-A-2026-257-4516</guid></item></channel></rss>"
+        ).encode()
+        page = check_boc.requests.Response()
+        page.status_code = 200
+        page._content = f"<p>{title}</p><p>{body}</p>".encode()
+        # What requests assumes when the server sends text/html without a charset.
+        page.encoding = "ISO-8859-1"
+        catalog = {
+            code: {
+                "Codigo": code,
+                "Denominacion": name,
+                "DenominacionesAnteriores": former,
+                "Activo": "1",
+            }
+            for code, name, former in catalogue
+        }
+        entries = {code: {"code": code, "name": name} for code, name in directory.items()}
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            (output / "history.csv").write_text(
+                "Codigo,DenominacionAnterior,DenominacionNueva,Fecha,Fuente,FuenteURL,Nota\n"
+                + history,
+                encoding="utf-8",
+            )
+            with (
+                unittest.mock.patch.multiple(
+                    check_boc,
+                    load_catalog=lambda: catalog,
+                    directory_index=lambda: entries,
+                    NAME_HISTORY=output / "history.csv",
+                    OUTPUT_DIR=output,
+                    OUTPUT_JSON=output / "watch.json",
+                    OUTPUT_MD=output / "watch.md",
+                    PENDING_MD=output / "pending.md",
+                ),
+                unittest.mock.patch.object(
+                    check_boc.requests.Session, "get", side_effect=[feed, page]
+                ),
+                unittest.mock.patch("sys.argv", ["check_boc.py"]),
+                unittest.mock.patch("builtins.print"),
+            ):
+                check_boc.main()
+            path = output / "pending.md"
+            return path.read_text(encoding="utf-8") if path.exists() else ""
+
+    def test_boc_order_ahead_of_the_directory_is_left_pending(self) -> None:
+        code, old, new = "38017664", "CIFP EN SAN SEBASTIÁN DE LA GOMERA", "CIFP LA GOMERA"
+        title = (
+            "ORDEN por la que se autoriza como denominación específica del Centro "
+            "Integrado de Formación Profesional en San Sebastián de la Gomera, la de "
+            "Centro Integrado de Formación Profesional “La Gomera”."
+        )
+        body = f"Centro con código {code}."
+        report = self.boc_pending(title, body, [(code, old, "")], {code: old})
+        self.assertIn(f"`{code}`: boc_name_not_applied", report)
+        # Corrected catalogue: the directory only lags while it keeps a former name.
+        self.assertEqual("", self.boc_pending(title, body, [(code, new, old)], {code: old}))
+        self.assertIn(
+            "name_differs_from_directory",
+            self.boc_pending(title, body, [(code, new, old)], {code: "CIFP GOMERA"}),
+        )
+        # A second centre quoted as background does not hide the pending order, not
+        # even when it already has the same specific name.
+        self.assertIn(
+            f"`{code}`: boc_name_not_applied",
+            self.boc_pending(
+                title,
+                body + " Antecedentes: código 38009618.",
+                [(code, old, ""), ("38009618", "CEPA LA GOMERA", "")],
+                {code: old, "38009618": "CEPA LA GOMERA"},
+            ),
+        )
+
+    def test_boc_order_for_two_centres_stays_pending_when_only_one_is_corrected(self) -> None:
+        title = (
+            'ORDEN por la que se autoriza el cambio de denominación específica de la EEI '
+            '"El Mayorazgo" (38016027) por "Elisa González de Chaves" y la EEI "Candelaria '
+            'El Lomo" (38016088) por "Astrofísica Irene González Hernández".'
+        )
+        first, second = "EEI EL MAYORAZGO", "EEI ASTROFÍSICA IRENE GONZÁLEZ HERNÁNDEZ"
+        report = self.boc_pending(
+            title,
+            "Códigos 38016027 y 38016088.",
+            [("38016027", first, ""), ("38016088", second, "EEI CANDELARIA EL LOMO")],
+            {"38016027": first, "38016088": second},
+        )
+        self.assertIn("`38016027`: boc_name_not_applied", report)
+        self.assertNotIn("`38016088`", report)
+
+    def test_boc_order_without_an_identifiable_name_or_centre_is_left_pending(self) -> None:
+        code, old, new = "35001426", "IES TOMÁS MILLER", "IES JERÓNIMO SAAVEDRA"
+        title = (
+            "ORDEN por la que se autoriza el cambio de la denominación específica del "
+            "Instituto de Educación Secundaria Tomás Miller por Jerónimo Saavedra."
+        )
+        body = f"Centro con código {code}."
+        url = "https://www.gobiernodecanarias.org/boc/2026/257/4516.html"
+        history = f"{code},{old},{new},2026-12-10,Orden,{url},\n"
+        self.assertIn(
+            f"`{code}`: boc_name_not_applied",
+            self.boc_pending(title, body, [(code, old, "")], {code: old}),
+        )
+        # The order may misquote the code, so neither source knows it.
+        self.assertIn(
+            "`35001462`: boc_name_not_applied",
+            self.boc_pending(
+                title, "Centro con código 35001462.", [(code, old, "")], {code: old}
+            ),
+        )
+        # Recording the order settles it, but only once the catalogue has the name.
+        self.assertEqual(
+            "", self.boc_pending(title, body, [(code, new, old)], {code: old}, history)
+        )
+        self.assertIn(
+            "boc_name_not_applied",
+            self.boc_pending(title, body, [(code, old, "")], {code: old}, history),
+        )
+
     def test_boc_pending_report_lists_only_discrepancies(self) -> None:
         def candidate(issues: list[str]) -> dict:
             return {
